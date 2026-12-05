@@ -8,6 +8,9 @@ node_modules/
 dist/
 build/
 
+# Uploaded trade screenshots (files live outside the DB)
+uploads/
+
 # Logs
 *.log
 npm-debug.log*

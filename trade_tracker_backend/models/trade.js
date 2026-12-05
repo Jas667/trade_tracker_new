@@ -31,6 +31,10 @@ module.exports = (sequelize) => {
     realized_pnl: {
       type: DataTypes.DECIMAL(12, 2),
       defaultValue: 0
+    },
+    notes: {
+      type: DataTypes.TEXT,
+      allowNull: true
     }
   });
 

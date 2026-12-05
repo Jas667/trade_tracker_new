@@ -2,7 +2,8 @@ const express = require('express');
 const router = express.Router();
 const ctrl = require('../controllers/tradeDetailController');
 const analytics = require('../controllers/analyticsController');
-const { Tag, Trade } = require('../models');
+const imageCtrl = require('../controllers/imageController');
+const { Tag, Trade, TradeDetail, TradeImage } = require('../models');
 
 // Existing routes
 router.post('/', ctrl.createTradeDetailAndMatch);
@@ -34,8 +35,8 @@ router.post('/tags', async (req, res) => {
 // Dynamic route must come AFTER specific routes like /tags
 router.get('/:id', async (req, res) => {
   try {
-    const trade = await require('../models').Trade.findByPk(req.params.id, {
-      include: [require('../models').TradeDetail, require('../models').Tag]
+    const trade = await Trade.findByPk(req.params.id, {
+      include: [TradeDetail, Tag, TradeImage]
     });
     if (!trade) return res.status(404).json({ error: 'Trade not found' });
     res.json(trade);
@@ -44,7 +45,12 @@ router.get('/:id', async (req, res) => {
   }
 });
 router.delete('/:id', ctrl.deleteTrade);
+router.put('/:id', ctrl.updateTradeNotes);
 router.post('/paste', ctrl.pasteTrades);
+
+// Trade images (screenshots)
+router.post('/:id/images', imageCtrl.uploadSingle('image'), imageCtrl.addImage);
+router.delete('/images/:imageId', imageCtrl.deleteImage);
  
 // TradeDetail edit endpoints
 router.put('/details/:id', ctrl.updateTradeDetail);

@@ -1,20 +1,21 @@
 const { Trade, TradeDetail, sequelize } = require("../models");
 const { Op } = require("sequelize");
+const { queryDayBounds } = require("../services/dayGroup");
+
+// Shared from/to filter (to is inclusive of the whole day)
+function applyDateFilter(field, where, from, to) {
+  const { start, endExclusive } = queryDayBounds(from, to);
+  if (start) where[field] = { [Op.gte]: start };
+  if (endExclusive) where[field] = { ...where[field], [Op.lt]: endExclusive };
+  return where;
+}
 
 module.exports = {
   async getPlByHour(req, res) {
     try {
       const { from, to, tags } = req.query;
       const detailWhere = { openClose: "Full Close" };
-
-      if (from && !isNaN(new Date(from))) {
-        detailWhere.dateTime = { [Op.gte]: new Date(from) };
-      }
-      if (to && !isNaN(new Date(to))) {
-        detailWhere.dateTime = detailWhere.dateTime
-          ? { ...detailWhere.dateTime, [Op.lte]: new Date(to) }
-          : { [Op.lte]: new Date(to) };
-      }
+      applyDateFilter("dateTime", detailWhere, from, to);
 
       let includes = [
         {
@@ -70,10 +71,10 @@ module.exports = {
           ]
         : [];
 
-      if (from) where.dateTime = { [Op.gte]: new Date(from) };
-      if (to) where.dateTime = { ...where.dateTime, [Op.lte]: new Date(to) };
+      applyDateFilter("open_time", where, from, to);
 
       const trades = await Trade.findAll({
+        where,
         include: [
           {
             model: require("../models").TradeDetail,
@@ -114,14 +115,7 @@ module.exports = {
       const THRESHOLD = 10; // Ignore trades with |P&L| < £10 (break-evens / noise)
 
       // Date filter on Trade.open_time (cleaner than filtering on details)
-      if (from && !isNaN(new Date(from))) {
-        where.open_time = { [Op.gte]: new Date(from) };
-      }
-      if (to && !isNaN(new Date(to))) {
-        where.open_time = where.open_time
-          ? { ...where.open_time, [Op.lte]: new Date(to) }
-          : { [Op.lte]: new Date(to) };
-      }
+      applyDateFilter("open_time", where, from, to);
 
       const includes = [
         {
@@ -194,7 +188,10 @@ module.exports = {
 
   async getAverageWinLoss(req, res) {
     try {
-      const trades = await Trade.findAll();
+      const { from, to } = req.query;
+      const where = {};
+      applyDateFilter("open_time", where, from, to);
+      const trades = await Trade.findAll({ where });
       const wins = trades
         .filter((t) => parseFloat(t.realized_pnl) > 7)
         .map((t) => parseFloat(t.realized_pnl));

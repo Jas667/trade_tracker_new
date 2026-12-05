@@ -1,16 +1,16 @@
-const { Trade, TradeDetail, Tag, sequelize } = require("../models");
+const { Trade, TradeDetail, Tag, TradeImage, sequelize } = require("../models");
 const {
   findTradeToAttach,
   findOpenTradesByMarket,
 } = require("../services/tradeMatching");
+const { parseTradeLine } = require("../services/parseTradeLine");
+const {
+  calculatePnL,
+  recalculateFromDetails,
+} = require("../services/pnlCalc");
+const { queryDayBounds } = require("../services/dayGroup");
 const { Op } = require("sequelize");
 const { UniqueConstraintError } = require("sequelize");
-
-function calculatePnL(openPrice, closePrice, qty, openBuySell) {
-  const priceDiff =
-    openBuySell === "Buy" ? closePrice - openPrice : openPrice - closePrice;
-  return priceDiff * qty;
-}
 
 module.exports = {
   async createTradeDetailAndMatch(req, res) {
@@ -108,17 +108,13 @@ module.exports = {
     try {
       const { from, to, tags } = req.query;
       const where = {};
-      const include = [TradeDetail, Tag];
+      const include = [TradeDetail, Tag, TradeImage];
 
-      if (from && !isNaN(new Date(from))) {
-        where.open_time = { [Op.gte]: new Date(from) };
-      }
-      if (to && !isNaN(new Date(to))) {
-        if (where.open_time) {
-          where.open_time[Op.lte] = new Date(to);
-        } else {
-          where.open_time = { [Op.lte]: new Date(to) };
-        }
+      // `to` is inclusive of the whole selected day
+      const { start, endExclusive } = queryDayBounds(from, to);
+      if (start) where.open_time = { [Op.gte]: start };
+      if (endExclusive) {
+        where.open_time = { ...where.open_time, [Op.lt]: endExclusive };
       }
 
       // Tag filtering (OR logic by tag name)
@@ -142,11 +138,53 @@ module.exports = {
   },
 
   async deleteTrade(req, res) {
+    const t = await sequelize.transaction();
     try {
       const { id } = req.params;
-      const deleted = await Trade.destroy({ where: { id } });
-      if (!deleted) return res.status(404).json({ error: "Trade not found" });
+      const trade = await Trade.findByPk(id, { transaction: t });
+      if (!trade) {
+        await t.rollback();
+        return res.status(404).json({ error: "Trade not found" });
+      }
+      // Collect image files before rows are removed
+      const imageRows = await TradeImage.findAll({
+        where: { trade_id: id },
+        transaction: t,
+      });
+      await TradeDetail.destroy({ where: { trade_id: id }, transaction: t });
+      await TradeImage.destroy({ where: { trade_id: id }, transaction: t });
+      await trade.destroy({ transaction: t });
+      await t.commit();
+
+      // Remove image files from disk (after commit; best-effort)
+      try {
+        const fs = require("fs/promises");
+        const path = require("path");
+        const { UPLOADS_DIR } = require("./imageController");
+        for (const img of imageRows) {
+          await fs
+            .unlink(path.join(UPLOADS_DIR, img.filename))
+            .catch(() => {});
+        }
+      } catch (cleanupErr) {
+        console.error("Image cleanup failed:", cleanupErr.message);
+      }
+
       res.json({ success: true });
+    } catch (err) {
+      await t.rollback();
+      res.status(400).json({ error: err.message });
+    }
+  },
+
+  async updateTradeNotes(req, res) {
+    try {
+      const { id } = req.params;
+      const { notes } = req.body;
+      const trade = await Trade.findByPk(id);
+      if (!trade) return res.status(404).json({ error: "Trade not found" });
+      await trade.update({ notes: notes ?? null });
+      res.json(trade);
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
@@ -248,48 +286,7 @@ async function recalculateTrade(tradeId, transaction) {
     order: [["dateTime", "ASC"]],
   });
 
-  let remaining = 0;
-  let realizedPnl = 0;
-  let status = "open";
-  let closeTime = null;
-
-  // Simple recalculation: sum open quantities and calculate P&L from closes
-  for (const d of details) {
-    const qty = parseFloat(d.quantity);
-    if (d.openClose === "Open") {
-      remaining += qty;
-    } else {
-      remaining -= Math.abs(qty);
-      // Find matching open price (simplified)
-      const openDetail = details.find(
-        (x) => x.openClose === "Open" && x.buySell !== d.buySell,
-      );
-      if (openDetail) {
-        const pnl = calculatePnL(
-          parseFloat(openDetail.price),
-          parseFloat(d.price),
-          Math.abs(qty),
-          openDetail.buySell,
-        );
-        realizedPnl += pnl;
-      }
-    }
-  }
-
-  if (remaining <= 0) {
-    status = "closed";
-    closeTime = details[details.length - 1]?.dateTime || null;
-  }
-
-  await trade.update(
-    {
-      remaining_quantity: Math.max(0, remaining),
-      realized_pnl: realizedPnl,
-      status,
-      close_time: closeTime,
-    },
-    { transaction },
-  );
+  await trade.update(recalculateFromDetails(details), { transaction });
 }
 
 async function updateTradeDetail(req, res) {
@@ -350,42 +347,4 @@ async function createTradeDetail(req, res) {
     await t.rollback();
     res.status(400).json({ error: err.message });
   }
-}
-
-// Helper used by paste
-function parseTradeLine(line) {
-  const regex =
-    /^(.+?)\s+(\d{2}\s+[A-Za-z]+\s+\d{4}\s+\d{2}:\d{2})\s+(\d+)\s+(\w+)\s+(Buy|Sell)\s+(Market|Stop|Limit)\s+([-\d.]+)\s+([\d.]+)\s+([-\d.]+)\s+(Open|Full Close)$/i;
-  const match = line.match(regex);
-  if (!match) return null;
-
-  const [
-    ,
-    market,
-    dateTimeStr,
-    reference,
-    tradeCcy,
-    buySell,
-    orderType,
-    quantity,
-    price,
-    spread,
-    openClose,
-  ] = match;
-  const dateTime = new Date(
-    dateTimeStr.replace(/(\d{2})\s+([A-Za-z]+)\s+(\d{4})/, "$1 $2 $3"),
-  );
-
-  return {
-    dateTime,
-    reference: parseInt(reference),
-    market: market.trim(),
-    tradeCcy,
-    buySell,
-    orderType,
-    quantity: parseFloat(quantity),
-    price: parseFloat(price),
-    spread: parseFloat(spread),
-    openClose: openClose === "Full Close" ? "Full Close" : "Open",
-  };
 }
